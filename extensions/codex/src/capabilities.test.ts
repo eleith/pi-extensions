@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { codexFastEligibility } from "./capabilities.ts";
+import { describe, expect, it } from "vitest";
+import { codexContextCeiling, codexFastEligibility } from "./capabilities.ts";
 
 const modelId = "future-codex-model";
 
@@ -71,4 +71,50 @@ it.each([
   { models: [{ id: modelId, service_tiers: [{ id: "priority" }] }] },
 ])("keeps unrecognized catalog schemas unknown: %j", (catalog) => {
   expect(codexFastEligibility(catalog, modelId)).toBe("unknown");
+});
+
+describe("Codex context ceiling", () => {
+  const entry = { slug: modelId, context_window: 272_000, max_context_window: 872_000 };
+
+  it("reads the advertised maximum for the exact slug", () => {
+    const other = { ...entry, slug: `${modelId}-preview`, max_context_window: 500_000 };
+    expect(codexContextCeiling({ models: [other, entry] }, modelId)).toBe(872_000);
+    expect(codexContextCeiling({ models: [other] }, modelId)).toBeUndefined();
+  });
+
+  it("rejects duplicate slugs even when only one row has a ceiling", () => {
+    const catalog = { models: [entry, { slug: modelId }] };
+    expect(codexContextCeiling(catalog, modelId)).toBeUndefined();
+  });
+
+  it.each([null, {}, { models: entry }, { models: [null] }])(
+    "returns no ceiling for a malformed catalog or row: %j",
+    (catalog) => {
+      expect(codexContextCeiling(catalog, modelId)).toBeUndefined();
+    },
+  );
+
+  it.each([
+    undefined,
+    null,
+    "872000",
+    0,
+    -1,
+    272_000.5,
+    NaN,
+    Infinity,
+    Number.MAX_SAFE_INTEGER + 1,
+  ])("requires both windows to be positive safe integers: %s", (value) => {
+    const invalidDefault = { ...entry, context_window: value };
+    const invalidCeiling = { ...entry, max_context_window: value };
+    expect(codexContextCeiling({ models: [invalidDefault] }, modelId)).toBeUndefined();
+    expect(codexContextCeiling({ models: [invalidCeiling] }, modelId)).toBeUndefined();
+  });
+
+  it("allows equal windows but rejects a ceiling below the default", () => {
+    const equalWindows = { ...entry, max_context_window: entry.context_window };
+    const inverted = { ...entry, max_context_window: entry.context_window - 1 };
+    expect(codexContextCeiling({ models: [equalWindows] }, modelId)).toBe(entry.context_window);
+    expect(codexContextCeiling({ models: [inverted] }, modelId)).toBeUndefined();
+  });
 });

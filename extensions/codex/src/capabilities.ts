@@ -16,6 +16,20 @@ export function codexFastEligibility(catalog: unknown, modelId: string): FastEli
   return "unknown";
 }
 
+export function codexContextCeiling(catalog: unknown, modelId: string): number | undefined {
+  const model = findCatalogModel(catalog, modelId);
+  if (!model) return undefined;
+
+  const { context_window: defaultWindow, max_context_window: ceiling } = model;
+  if (!isPositiveSafeInteger(defaultWindow) || !isPositiveSafeInteger(ceiling)) return undefined;
+  if (ceiling < defaultWindow) return undefined;
+  return ceiling;
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 function findCatalogModel(catalog: unknown, modelId: string): CatalogModel | undefined {
   if (!modelId) return undefined;
   const models = readObject(catalog)?.models;
