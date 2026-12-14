@@ -1,5 +1,12 @@
 # @eleith-pi/codex
 
+## 0.2.5
+
+### Patch Changes
+
+- 94e556a: Update the catalog client version so GPT-6.3 Astra can discover its 872K extended context limit and check Fast mode eligibility.
+- 545a2bb: Look up the extended context limit for unfamiliar official Codex models when explicitly enabling extended context. Save the verified limit on the active branch so it can be reused offline after reload or toggling context off and back on.
+
 ## 0.2.4
 
 ### Patch Changes
