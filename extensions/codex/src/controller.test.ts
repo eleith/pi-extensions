@@ -1,8 +1,12 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
+import type { fetchCodexModelCatalog } from "./client.ts";
 import { ContextController, type ContextAPI, type ContextHost } from "./controller.ts";
-import { CONTEXT_ENTRY, type ContextPreference } from "./state.ts";
+import { CONTEXT_ENTRY, CONTEXT_EXPANSION_ENTRY, type ContextPreference } from "./state.ts";
+
+const OFFICIAL_BASE = "https://chatgpt.com/backend-api";
+const DISCOVERED_CEILING = 640_000;
 
 describe("ContextController", () => {
   it.each(
@@ -925,6 +929,300 @@ describe("ContextController", () => {
   });
 });
 
+describe("explicit Codex context discovery", () => {
+  it("looks up an unfamiliar model only on enable and records the ceiling after applying it", async () => {
+    const f = fixture(officialModel());
+    await f.controller.restore(f.ctx);
+    await f.controller.reconcile(f.ctx);
+    expect(f.controller.getStatus(f.ctx)?.extendedWindow).toBeUndefined();
+    await f.controller.handle("off", f.ctx);
+    expect(f.fetchCatalog).not.toHaveBeenCalled();
+
+    await f.controller.handle("toggle", f.ctx);
+    expect(f.fetchCatalog).toHaveBeenCalledOnce();
+    expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+    expect(f.catalog.contextWindow).toBe(272_000);
+    expect(f.api.appendEntry.mock.calls).toEqual([
+      [
+        CONTEXT_EXPANSION_ENTRY,
+        { provider: f.catalog.provider, modelId: f.catalog.id, contextWindow: DISCOVERED_CEILING },
+      ],
+      [CONTEXT_ENTRY, { ...preference(true, f.catalog.id), catalogCeiling: DISCOVERED_CEILING }],
+    ]);
+    expect(f.controller.getStatus(f.ctx)?.extendedWindow).toBe(DISCOVERED_CEILING);
+  });
+
+  it.each([false, true])(
+    "restores the baseline on a sibling branch without carrying the ceiling over (reload=%s)",
+    async (reload) => {
+      const f = fixture(officialModel());
+      await f.controller.handle("on", f.ctx);
+      expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+      // Pi keeps the enlarged selection while tree navigation holds its idle lock.
+      f.state.branch = [];
+      f.state.idle = false;
+      await f.controller.restore(f.ctx);
+      expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+      f.state.idle = true;
+      let controller = f.controller;
+      if (reload) {
+        f.controller.shutdown();
+        controller = new ContextController(f.api, "personal:codex", f.fetchCatalog);
+        await controller.restore(f.ctx);
+      } else {
+        await controller.reconcile(f.ctx);
+      }
+      expect(f.state.current?.contextWindow).toBe(272_000);
+      expect(controller.getStatus(f.ctx)?.extendedWindow).toBeUndefined();
+      expect(f.confirm).toHaveBeenCalledOnce();
+      expect(f.state.branch).toEqual([]);
+      expect(f.fetchCatalog).toHaveBeenCalledOnce();
+
+      await controller.handle("on", f.ctx);
+      expect(f.fetchCatalog).toHaveBeenCalledTimes(2);
+      expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+    },
+  );
+
+  it("does not save a sibling's ceiling when dismissing the automatic reduction", async () => {
+    const f = fixture(officialModel());
+    await f.controller.handle("on", f.ctx);
+    f.state.branch = [];
+    f.confirm.mockResolvedValueOnce(false);
+    await f.controller.restore(f.ctx);
+    await f.controller.reconcile(f.ctx);
+    expect(f.confirm).toHaveBeenCalledOnce();
+    expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+    expect(f.controller.getStatus(f.ctx)?.extendedWindow).toBeUndefined();
+    expect(f.state.branch).toEqual([]);
+    expect(f.fetchCatalog).toHaveBeenCalledOnce();
+
+    // The dismissal only suppresses the same reduction on this branch.
+    f.state.branch = [entry(preference(true, "gpt-6-sol"))];
+    const bundled = officialModel("gpt-6-sol");
+    f.state.catalog = bundled;
+    await f.assign(bundled);
+    await f.controller.restore(f.ctx);
+    expect(f.state.current?.contextWindow).toBe(872_000);
+    expect(f.fetchCatalog).toHaveBeenCalledOnce();
+  });
+
+  it("allows explicit off without a saved ceiling, but does not change an untracked custom window automatically", async () => {
+    const f = fixture(officialModel());
+    f.state.current = { ...f.catalog, contextWindow: DISCOVERED_CEILING };
+    await f.controller.restore(f.ctx);
+    expect(f.api.setModel).not.toHaveBeenCalled();
+    await f.controller.handle("off", f.ctx);
+    expect(f.state.current?.contextWindow).toBe(272_000);
+    expect(f.confirm).toHaveBeenCalledOnce();
+    expect(f.fetchCatalog).not.toHaveBeenCalled();
+  });
+
+  it("records the remote ceiling without reducing a larger Pi baseline", async () => {
+    const f = fixture({ ...officialModel(), contextWindow: 700_000 });
+    await f.controller.handle("on", f.ctx);
+    expect(f.api.setModel).not.toHaveBeenCalled();
+    expect(f.confirm).not.toHaveBeenCalled();
+    expect(f.api.appendEntry).toHaveBeenCalledExactlyOnceWith(CONTEXT_ENTRY, {
+      ...preference(true, f.catalog.id),
+      catalogCeiling: DISCOVERED_CEILING,
+    });
+  });
+
+  it("does not restore from history when a cached ceiling was never applied", async () => {
+    const f = fixture({ ...officialModel(), contextWindow: DISCOVERED_CEILING });
+    await f.controller.handle("on", f.ctx);
+    expect(f.api.setModel).not.toHaveBeenCalled();
+
+    f.state.branch = [];
+    f.state.catalog = { ...f.catalog, contextWindow: 272_000 };
+    await f.controller.restore(f.ctx);
+    expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+    expect(f.confirm).not.toHaveBeenCalled();
+    expect(f.api.setModel).not.toHaveBeenCalled();
+  });
+
+  it("uses a bundled ceiling without consulting the account catalog", async () => {
+    const f = fixture(officialModel("gpt-6-sol"));
+    await f.controller.handle("on", f.ctx);
+    expect(f.state.current?.contextWindow).toBe(872_000);
+    expect(f.fetchCatalog).not.toHaveBeenCalled();
+  });
+
+  it.each(["provider override", "no OAuth", "incompatible baseline"])(
+    "does not look up a ceiling with %s",
+    async (reason) => {
+      const f = fixture(officialModel());
+      if (reason === "provider override") f.state.providerOverride = true;
+      if (reason === "no OAuth") f.state.usingOAuth = false;
+      if (reason === "incompatible baseline") f.state.catalog = undefined;
+      await f.controller.handle("on", f.ctx);
+      expect(f.fetchCatalog).not.toHaveBeenCalled();
+      expect(f.api.setModel).not.toHaveBeenCalled();
+      expect(f.api.appendEntry).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not replay a saved ceiling through a provider override", async () => {
+    const f = fixture(officialModel());
+    f.state.providerOverride = true;
+    const saved = { ...preference(true, f.catalog.id), catalogCeiling: DISCOVERED_CEILING };
+    f.state.branch = [entry(saved)];
+    await f.controller.restore(f.ctx);
+    expect(f.controller.getStatus(f.ctx)?.extendedWindow).toBeUndefined();
+    expect(f.api.setModel).not.toHaveBeenCalled();
+    expect(f.fetchCatalog).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing ceiling", "lookup failure", "selection rejection"])(
+    "does not persist a ceiling after %s",
+    async (failure) => {
+      const f = fixture(officialModel());
+      if (failure === "missing ceiling") f.fetchCatalog.mockResolvedValueOnce({ models: [] });
+      if (failure === "lookup failure") f.fetchCatalog.mockRejectedValueOnce(new Error("secret"));
+      if (failure === "selection rejection") f.state.accepted = false;
+      await f.controller.handle("on", f.ctx);
+      expect(f.fetchCatalog).toHaveBeenCalledOnce();
+      expect(f.state.current).toBe(f.catalog);
+      expect(f.api.appendEntry).not.toHaveBeenCalled();
+      expect(f.notify).toHaveBeenLastCalledWith(expect.any(String), "warning");
+      expect(f.notify).not.toHaveBeenCalledWith(expect.stringContaining("secret"), "warning");
+    },
+  );
+
+  it("records the lookup for an older on choice without a ceiling", async () => {
+    const f = fixture(officialModel());
+    f.state.branch = [entry(preference(true, f.catalog.id))];
+    await f.controller.restore(f.ctx);
+    expect(f.fetchCatalog).not.toHaveBeenCalled();
+    await f.controller.handle("on", f.ctx);
+    expect(f.api.appendEntry).toHaveBeenLastCalledWith(CONTEXT_ENTRY, {
+      ...preference(true, f.catalog.id),
+      catalogCeiling: DISCOVERED_CEILING,
+    });
+  });
+
+  it.each(["model select", "branch restore", "shutdown"])(
+    "cancels a lookup on %s without reading the expired command context",
+    async (event) => {
+      const f = fixture(officialModel());
+      const waiting = deferred<unknown>();
+      f.fetchCatalog.mockReturnValueOnce(waiting.promise);
+      const request = f.controller.handle("on", f.ctx);
+      const signal = f.fetchCatalog.mock.calls[0][1];
+      const live = f.replaceRoot();
+      if (event === "model select") {
+        f.state.current = officialModel("another-model");
+        await f.controller.modelSelected(live);
+      } else if (event === "branch restore") {
+        await f.controller.restore(live);
+      } else {
+        f.controller.shutdown(live);
+      }
+      expect(signal?.aborted).toBe(true);
+      waiting.resolve(accountCatalog(f.catalog.id));
+      await request;
+      expect(f.state.staleReads).toBe(0);
+      expect(f.api.setModel).not.toHaveBeenCalled();
+      expect(f.api.appendEntry).not.toHaveBeenCalled();
+      expect(f.notify).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each<{ name: string; interfere: (f: ReturnType<typeof fixture>) => void }>([
+    {
+      name: "leaf",
+      interfere: (f) => {
+        f.state.leafId = "leaf-b";
+      },
+    },
+    {
+      name: "model metadata",
+      interfere: (f) => {
+        f.state.current = { ...f.catalog, maxTokens: 12_000 };
+      },
+    },
+    {
+      name: "catalog baseline",
+      interfere: (f) => {
+        f.state.catalog = { ...f.catalog, contextWindow: 500_000 };
+      },
+    },
+    {
+      name: "busy session",
+      interfere: (f) => {
+        f.state.idle = false;
+      },
+    },
+  ])("discards a result after a change to $name while fetching", async ({ interfere }) => {
+    const f = fixture(officialModel());
+    const waiting = deferred<unknown>();
+    f.fetchCatalog.mockReturnValueOnce(waiting.promise);
+    const request = f.controller.handle("on", f.ctx);
+    interfere(f);
+    waiting.resolve(accountCatalog(f.catalog.id));
+    await request;
+    expect(f.api.setModel).not.toHaveBeenCalled();
+    expect(f.api.appendEntry).not.toHaveBeenCalled();
+  });
+
+  it("a cancelled lookup cannot unlock a newer lookup when it settles", async () => {
+    const f = fixture(officialModel());
+    const earlier = deferred<unknown>();
+    const later = deferred<unknown>();
+    f.fetchCatalog.mockReturnValueOnce(earlier.promise).mockReturnValueOnce(later.promise);
+    const cancelled = f.controller.handle("on", f.ctx);
+    const live = f.replaceRoot();
+    await f.controller.restore(live);
+    const pending = f.controller.handle("on", live);
+
+    earlier.resolve(accountCatalog(f.catalog.id));
+    await cancelled;
+    await f.controller.handle("off", live);
+    expect(f.notify).toHaveBeenLastCalledWith(
+      "Wait for the current run or context change to finish.",
+      "warning",
+    );
+    expect(f.api.setModel).not.toHaveBeenCalled();
+    later.resolve(accountCatalog(f.catalog.id));
+    await pending;
+    expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+    expect(f.api.appendEntry).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["provider override", "catalog baseline"])(
+    "does not save a ceiling if %s changes while setModel is pending",
+    async (change) => {
+      const f = fixture(officialModel());
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      f.api.setModel.mockImplementationOnce(async (model) => {
+        started.resolve();
+        await finish.promise;
+        await f.assign(model);
+        return true;
+      });
+      const request = f.controller.handle("on", f.ctx);
+      await started.promise;
+      if (change === "provider override") f.state.providerOverride = true;
+      else f.state.catalog = { ...f.catalog, contextWindow: 500_000 };
+      finish.resolve();
+      await request;
+      expect(f.api.appendEntry).not.toHaveBeenCalled();
+      expect(f.api.setThinkingLevel).not.toHaveBeenCalled();
+      expect(f.notify).toHaveBeenLastCalledWith(expect.stringContaining("uncertain"), "warning");
+    },
+  );
+});
+
+function officialModel(id = "future-codex-test-model"): Model<Api> {
+  return { ...model(id), baseUrl: OFFICIAL_BASE };
+}
+
+function accountCatalog(slug: string) {
+  return { models: [{ slug, context_window: 272_000, max_context_window: DISCOVERED_CEILING }] };
+}
+
 function model(id = "gpt-6-sol", provider = "openai-codex"): Model<Api> {
   return {
     id,
@@ -970,6 +1268,7 @@ function fixture(catalog = model()) {
     current: catalog as Model<Api> | undefined,
     thinking: "medium" as ReturnType<ContextAPI["getThinkingLevel"]>,
     branch: [] as SessionEntry[],
+    transcript: [] as SessionEntry[],
     idle: true,
     hasUI: true,
     sessionId: "session-a",
@@ -981,7 +1280,10 @@ function fixture(catalog = model()) {
     cloneSelection: false,
     accepted: true,
     staleReads: 0,
+    usingOAuth: true,
+    providerOverride: false,
   };
+  const fetchCatalog = vi.fn<typeof fetchCodexModelCatalog>(async () => accountCatalog(catalog.id));
   const notify = vi.fn<ContextHost["ui"]["notify"]>();
   const confirm = vi.fn<ContextHost["ui"]["confirm"]>(async () => true);
 
@@ -1000,7 +1302,14 @@ function fixture(catalog = model()) {
       },
       get modelRegistry() {
         check();
-        return { find: () => state.catalog };
+        return {
+          find: () => state.catalog,
+          getProvider: () => ({ baseUrl: OFFICIAL_BASE, getModels: () => [catalog] }),
+          getProviderAuth: async () => undefined,
+          isUsingOAuth: () => state.usingOAuth,
+          getRegisteredProviderConfig: () => (state.providerOverride ? {} : undefined),
+          getRegisteredNativeProvider: () => undefined,
+        };
       },
       get hasUI() {
         check();
@@ -1024,6 +1333,10 @@ function fixture(catalog = model()) {
           getBranch() {
             check();
             return state.branch;
+          },
+          getEntries() {
+            check();
+            return state.transcript;
           },
           getSessionId() {
             check();
@@ -1063,12 +1376,15 @@ function fixture(catalog = model()) {
       state.thinking = thinking;
     }),
     appendEntry: vi.fn<ContextAPI["appendEntry"]>((customType, data) => {
-      state.branch.push(entry(data, customType));
+      const appended = entry(data, customType);
+      state.branch.push(appended);
+      state.transcript.push(appended);
     }),
   } satisfies ContextAPI;
-  const controller = new ContextController(api, "personal:codex");
+  const controller = new ContextController(api, "personal:codex", fetchCatalog);
   return {
     catalog,
+    fetchCatalog,
     state,
     api,
     controller,

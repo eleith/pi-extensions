@@ -1,10 +1,18 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { codexContextCeiling } from "./capabilities.ts";
+import { CodexAccountError, fetchCodexModelCatalog, type CodexAccountRegistry } from "./client.ts";
 import { contextProfile, modelKey } from "./profiles.ts";
-import { CONTEXT_ENTRY, readPreferences, type ContextPreference } from "./state.ts";
+import { isDirectCodexSelection } from "./request-scope.ts";
+import {
+  CONTEXT_ENTRY,
+  CONTEXT_EXPANSION_ENTRY,
+  hasRecordedExpansion,
+  readPreferences,
+  type ContextPreference,
+} from "./state.ts";
 import type { ContextStatus } from "./status.ts";
 
-// Small public ports: no provider calls, catalog refresh, or settings-file reads.
 export type ContextAPI = Pick<
   ExtensionAPI,
   "setModel" | "getThinkingLevel" | "setThinkingLevel" | "appendEntry"
@@ -13,13 +21,40 @@ export type ContextHost = Pick<
   ExtensionContext,
   "model" | "hasUI" | "isIdle" | "getContextUsage"
 > & {
-  readonly modelRegistry: Pick<ExtensionContext["modelRegistry"], "find">;
+  readonly modelRegistry: CodexAccountRegistry &
+    Pick<
+      ExtensionContext["modelRegistry"],
+      "find" | "getRegisteredProviderConfig" | "getRegisteredNativeProvider"
+    >;
   readonly ui: Pick<ExtensionContext["ui"], "notify" | "confirm">;
   readonly sessionManager: Pick<
     ExtensionContext["sessionManager"],
-    "getBranch" | "getSessionId" | "getLeafId"
+    "getBranch" | "getEntries" | "getSessionId" | "getLeafId"
   >;
 };
+
+interface ContextOperation {
+  readonly abortController: AbortController;
+  readonly phase: "lookup" | "change";
+}
+
+interface Ceiling {
+  readonly value: number;
+  readonly source: "bundled" | "saved" | "discovered";
+}
+
+interface WindowChange {
+  readonly mode: "extended" | "standard";
+  readonly origin: "command" | "replay";
+  readonly ceiling?: Ceiling;
+}
+
+interface LookupSnapshot {
+  readonly model: Model<Api>;
+  readonly standardWindow: number;
+  readonly sessionId: string;
+  readonly leafId: string | null;
+}
 
 function matches(current: Model<Api> | undefined, expected: Model<Api>): boolean {
   return (
@@ -46,6 +81,30 @@ function baseline(ctx: ContextHost, model: Model<Api>): number | undefined {
     : undefined;
 }
 
+function canRestoreFromHistory(
+  ctx: ContextHost,
+  model: Model<Api>,
+  standardWindow: number,
+): boolean {
+  // Pi can retain an enlarged selection across tree navigation and reload. Only
+  // a recorded expansion permits cleanup; a cached ceiling is not enough.
+  return (
+    model.contextWindow > standardWindow &&
+    hasRecordedExpansion(ctx.sessionManager.getEntries(), model)
+  );
+}
+
+function canUseLookupResult(ctx: ContextHost, snapshot: LookupSnapshot): boolean {
+  return (
+    matches(ctx.model, snapshot.model) &&
+    ctx.isIdle() &&
+    ctx.sessionManager.getSessionId() === snapshot.sessionId &&
+    ctx.sessionManager.getLeafId() === snapshot.leafId &&
+    baseline(ctx, snapshot.model) === snapshot.standardWindow &&
+    isDirectCodexSelection(ctx)
+  );
+}
+
 function tokens(value: number | null | undefined): string {
   return typeof value === "number" && Number.isFinite(value)
     ? value.toLocaleString("en-US")
@@ -54,16 +113,17 @@ function tokens(value: number | null | undefined): string {
 
 export class ContextController {
   private preferences = new Map<string, ContextPreference>();
-  private changing: AbortController | undefined;
+  private activeOperation: ContextOperation | undefined;
   private selecting = false;
   private replayPaused = false;
-  private declinedExtendedReduction?: { model: Model<Api>; target: number };
+  private declinedReduction?: { model: Model<Api>; target: number };
   private revision = 0;
   private disposed = false;
 
   constructor(
     private readonly pi: ContextAPI,
     private readonly commandName: string,
+    private readonly fetchCatalog: typeof fetchCodexModelCatalog = fetchCodexModelCatalog,
   ) {}
 
   async restore(ctx: ContextHost): Promise<void> {
@@ -83,11 +143,25 @@ export class ContextController {
   }
 
   async reconcile(ctx: ContextHost): Promise<void> {
-    if (this.disposed || this.replayPaused || this.selecting || this.changing || !ctx.isIdle())
+    if (
+      this.disposed ||
+      this.replayPaused ||
+      this.selecting ||
+      this.activeOperation ||
+      !ctx.isIdle()
+    ) {
       return;
+    }
     const model = ctx.model;
-    if (!model || !contextProfile(model)) return;
-    await this.change(ctx, this.preferences.get(modelKey(model))?.extended === true, false);
+    if (!model) return;
+    const ceiling = this.knownCeiling(ctx, model);
+    const extended =
+      ceiling !== undefined && this.preferences.get(modelKey(model))?.extended === true;
+    await this.change(ctx, model, {
+      mode: extended ? "extended" : "standard",
+      origin: "replay",
+      ceiling,
+    });
   }
 
   async handle(args: string, ctx: ContextHost): Promise<void> {
@@ -97,16 +171,25 @@ export class ContextController {
       ctx.ui.notify(`Usage: /${this.commandName} context [on|off|toggle]`, "warning");
       return;
     }
-    if (this.changing || this.selecting || !ctx.isIdle()) {
+    if (this.activeOperation || this.selecting || !ctx.isIdle()) {
       ctx.ui.notify("Wait for the current run or context change to finish.", "warning");
       return;
     }
     const model = ctx.model;
     const previous = model && this.preferences.get(modelKey(model));
     const extended = action === "on" || (action === "toggle" && previous?.extended !== true);
+    const ceiling = model && this.knownCeiling(ctx, model);
     this.replayPaused = false;
-    this.declinedExtendedReduction = undefined;
-    await this.change(ctx, extended, true);
+    this.declinedReduction = undefined;
+    if (model && extended && ceiling === undefined && isDirectCodexSelection(ctx)) {
+      await this.discoverAndEnable(ctx, model);
+    } else {
+      await this.change(ctx, model, {
+        mode: extended ? "extended" : "standard",
+        origin: "command",
+        ceiling,
+      });
+    }
   }
 
   shutdown(ctx?: ContextHost): void {
@@ -120,12 +203,12 @@ export class ContextController {
     if (this.disposed) return undefined;
     const model = ctx.model;
     if (!model) return undefined;
-    const profile = contextProfile(model);
+    const ceiling = this.knownCeiling(ctx, model);
     const standardWindow = baseline(ctx, model);
-    let extendedWindow: number | undefined;
-    if (profile && standardWindow !== undefined) {
-      extendedWindow = Math.max(standardWindow, profile.extendedWindow);
-    }
+    const extendedWindow =
+      ceiling !== undefined && standardWindow !== undefined
+        ? Math.max(standardWindow, ceiling.value)
+        : undefined;
     const desiredExtended = this.preferences.get(modelKey(model))?.extended;
     return {
       model,
@@ -135,15 +218,67 @@ export class ContextController {
       desiredExtended,
       replayPaused:
         this.replayPaused ||
-        (desiredExtended === true && this.wasExtendedReductionDeclined(model, extendedWindow)),
+        this.wasReductionDeclined(model, desiredExtended ? extendedWindow : standardWindow),
       branch: ctx.sessionManager.getBranch(),
     };
   }
 
-  private async change(ctx: ContextHost, extended: boolean, command: boolean): Promise<void> {
-    const current = ctx.model;
-    const profile = contextProfile(current);
-    if (!current || !profile) {
+  private knownCeiling(ctx: ContextHost, model: Model<Api>): Ceiling | undefined {
+    const bundled = contextProfile(model);
+    if (bundled) return { value: bundled.extendedWindow, source: "bundled" };
+    const saved = this.preferences.get(modelKey(model))?.catalogCeiling;
+    return saved !== undefined && isDirectCodexSelection(ctx)
+      ? { value: saved, source: "saved" }
+      : undefined;
+  }
+
+  private async discoverAndEnable(ctx: ContextHost, current: Model<Api>): Promise<void> {
+    const standardWindow = this.requireBaseline(ctx, current);
+    if (standardWindow === undefined) return;
+    const snapshot: LookupSnapshot = {
+      model: { ...current },
+      standardWindow,
+      sessionId: ctx.sessionManager.getSessionId(),
+      leafId: ctx.sessionManager.getLeafId(),
+    };
+    const revision = this.revision;
+    const lookup: ContextOperation = { abortController: new AbortController(), phase: "lookup" };
+    this.activeOperation = lookup;
+    try {
+      const result = await this.lookupCeiling(
+        ctx.modelRegistry,
+        snapshot.model.id,
+        lookup.abortController.signal,
+      );
+      // A branch switch or shutdown can expire the command context while waiting.
+      if (!this.live(revision) || lookup.abortController.signal.aborted) return;
+      if (!canUseLookupResult(ctx, snapshot)) return;
+      if ("error" in result) {
+        ctx.ui.notify(
+          `Could not enable extended context: ${result.error} Preference unchanged.`,
+          "warning",
+        );
+        return;
+      }
+      await this.change(ctx, snapshot.model, {
+        mode: "extended",
+        origin: "command",
+        ceiling: { value: result.ceiling, source: "discovered" },
+      });
+    } finally {
+      if (this.activeOperation === lookup) this.activeOperation = undefined;
+    }
+  }
+
+  private async change(
+    ctx: ContextHost,
+    current: Model<Api> | undefined,
+    { mode, origin, ceiling }: WindowChange,
+  ): Promise<void> {
+    const command = origin === "command";
+    const extended = mode === "extended";
+    const dynamic = ceiling?.source !== "bundled";
+    if (!current || (!ceiling && (extended || !isDirectCodexSelection(ctx)))) {
       if (command) {
         const selected = current ? modelKey(current) : "the selected model";
         ctx.ui.notify(
@@ -153,49 +288,75 @@ export class ContextController {
       }
       return;
     }
-    const standardWindow = baseline(ctx, current);
-    if (standardWindow === undefined) {
-      ctx.ui.notify(
-        `Catalog baseline is unknown or incompatible. Reselect a catalog model and inspect /${this.commandName} before changing the window.`,
-        "warning",
-      );
-      return;
-    }
-    const target = extended ? Math.max(standardWindow, profile.extendedWindow) : standardWindow;
+    const standardWindow =
+      command || ceiling ? this.requireBaseline(ctx, current) : baseline(ctx, current);
+    if (standardWindow === undefined) return;
+    const extendedWindow = Math.max(standardWindow, ceiling?.value ?? standardWindow);
+    const target = extended ? extendedWindow : standardWindow;
     if (!command) {
       if (current.contextWindow === target) return;
-      if (extended && this.wasExtendedReductionDeclined(current, target)) return;
+      if (this.wasReductionDeclined(current, target)) return;
+      if (!ceiling && !canRestoreFromHistory(ctx, current, standardWindow)) return;
+    } else if (!ceiling && current.contextWindow === standardWindow) {
+      ctx.ui.notify(`Already using catalog context: ${tokens(standardWindow)} tokens.`, "info");
+      return;
     }
+
     const model = { ...current };
+    const compatible = () =>
+      !dynamic || (isDirectCodexSelection(ctx) && baseline(ctx, model) === standardWindow);
     const revision = this.revision;
-    const operation = new AbortController();
-    this.changing = operation;
+    const operation: ContextOperation = { abortController: new AbortController(), phase: "change" };
+    this.activeOperation = operation;
     try {
       if (target < model.contextWindow) {
-        const answer = await this.confirmReduction(ctx, model, target, operation.signal);
-        if (!this.live(revision)) return;
+        const answer = await this.confirmReduction(
+          ctx,
+          model,
+          target,
+          operation.abortController.signal,
+        );
+        if (!this.live(revision) || !compatible()) return;
         if (answer !== "confirmed") {
           if (answer === "declined") {
             if (extended) {
-              this.declinedExtendedReduction = { model, target };
+              this.declinedReduction = { model, target };
               ctx.ui.notify("Keeping the current context window.", "info");
-            } else if (
-              !command &&
-              model.contextWindow === Math.max(standardWindow, profile.extendedWindow)
-            ) {
+            } else if (!command && !dynamic && model.contextWindow === extendedWindow) {
               this.remember(model, true);
               ctx.ui.notify("Keeping extended context on this branch.", "info");
+            } else if (!command && dynamic) {
+              this.declinedReduction = { model, target };
+              ctx.ui.notify(
+                `Keeping the current window. Use /${this.commandName} context on to save extended context on this branch.`,
+                "info",
+              );
             }
           }
           return;
         }
       }
-      if (!this.live(revision) || !(await this.apply(ctx, model, target))) return;
-      if (!this.live(revision)) return;
+      if (!this.live(revision) || !compatible()) return;
+      if (!(await this.apply(ctx, model, target, compatible)) || !this.live(revision)) return;
+      if (!compatible()) {
+        this.uncertain(ctx);
+        return;
+      }
+      if (dynamic && target > standardWindow && target !== model.contextWindow) {
+        this.pi.appendEntry(CONTEXT_EXPANSION_ENTRY, {
+          provider: model.provider,
+          modelId: model.id,
+          contextWindow: target,
+        });
+      }
       if (command) {
-        this.remember(model, extended);
+        this.remember(
+          model,
+          extended,
+          ceiling?.source === "discovered" ? ceiling.value : undefined,
+        );
         let message = `Context ${extended ? "extended" : "restored"}: ${tokens(target)} tokens.`;
-        if (standardWindow >= profile.extendedWindow) {
+        if (ceiling && standardWindow >= ceiling.value) {
           if (extended) {
             message = `Using catalog context: ${tokens(target)} tokens. No extension is needed.`;
           } else {
@@ -209,21 +370,57 @@ export class ContextController {
     } catch {
       if (this.live(revision)) this.uncertain(ctx);
     } finally {
-      if (this.changing === operation) this.changing = undefined;
+      if (this.activeOperation === operation) this.activeOperation = undefined;
     }
   }
 
-  private wasExtendedReductionDeclined(model: Model<Api>, target: number | undefined): boolean {
-    const decline = this.declinedExtendedReduction;
+  private requireBaseline(ctx: ContextHost, model: Model<Api>): number | undefined {
+    const standardWindow = baseline(ctx, model);
+    if (standardWindow === undefined) {
+      ctx.ui.notify(
+        `Catalog baseline is unknown or incompatible. Reselect a catalog model and inspect /${this.commandName} before changing the window.`,
+        "warning",
+      );
+    }
+    return standardWindow;
+  }
+
+  private async lookupCeiling(
+    registry: CodexAccountRegistry,
+    modelId: string,
+    signal: AbortSignal,
+  ): Promise<{ ceiling: number } | { error: string }> {
+    try {
+      const catalog = await this.fetchCatalog(registry, signal);
+      const ceiling = codexContextCeiling(catalog, modelId);
+      return ceiling === undefined
+        ? { error: "The Codex catalog did not advertise a valid ceiling for this model." }
+        : { ceiling };
+    } catch (error) {
+      return {
+        error:
+          error instanceof CodexAccountError ? error.message : "The Codex catalog lookup failed.",
+      };
+    }
+  }
+
+  private wasReductionDeclined(model: Model<Api>, target: number | undefined): boolean {
+    const decline = this.declinedReduction;
     return decline !== undefined && decline.target === target && matches(model, decline.model);
   }
 
-  private remember(model: Model<Api>, extended: boolean): void {
+  private remember(model: Model<Api>, extended: boolean, catalogCeiling?: number): void {
     const key = modelKey(model);
     const previous = this.preferences.get(key);
-    if (previous?.extended === extended) return;
+    if (
+      previous?.extended === extended &&
+      (catalogCeiling === undefined || previous.catalogCeiling === catalogCeiling)
+    ) {
+      return;
+    }
     const preference: ContextPreference = {
       ...previous,
+      ...(catalogCeiling === undefined ? {} : { catalogCeiling }),
       provider: model.provider,
       modelId: model.id,
       extended,
@@ -279,7 +476,12 @@ export class ContextController {
     return confirmed ? "confirmed" : "declined";
   }
 
-  private async apply(ctx: ContextHost, model: Model<Api>, target: number): Promise<boolean> {
+  private async apply(
+    ctx: ContextHost,
+    model: Model<Api>,
+    target: number,
+    compatible: () => boolean,
+  ): Promise<boolean> {
     if (!matches(ctx.model, model) || !ctx.isIdle()) {
       this.uncertain(ctx);
       return false;
@@ -298,7 +500,8 @@ export class ContextController {
         ctx.sessionManager.getSessionId() !== sessionId ||
         !this.branchCompatible(ctx, leafId, model) ||
         !ctx.isIdle() ||
-        !matches(ctx.model, accepted ? { ...model, contextWindow: target } : model)
+        !matches(ctx.model, accepted ? { ...model, contextWindow: target } : model) ||
+        !compatible()
       ) {
         this.uncertain(ctx);
         return false;
@@ -357,13 +560,14 @@ export class ContextController {
   }
 
   private invalidate(ctx?: ContextHost): void {
-    if (this.changing || this.selecting) {
+    // A lookup can be cancelled without leaving model selection uncertain.
+    if (this.activeOperation?.phase === "change" || this.selecting) {
       if (ctx) this.uncertain(ctx);
       else this.replayPaused = true;
     }
     this.revision++;
-    this.declinedExtendedReduction = undefined;
-    this.changing?.abort();
-    this.changing = undefined;
+    this.declinedReduction = undefined;
+    this.activeOperation?.abortController.abort();
+    this.activeOperation = undefined;
   }
 }
