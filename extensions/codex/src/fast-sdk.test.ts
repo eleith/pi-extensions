@@ -28,12 +28,16 @@ const directory = await vi.hoisted(async () => {
   return directory;
 });
 
-const CATALOG_URL = "https://chatgpt.com/backend-api/codex/models?client_version=0.170.0";
+const CATALOG_URL = "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3";
 const RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
 const SOCKET_URL = "wss://chatgpt.com/backend-api/codex/responses";
 const FAST_ENTRY = "eleith-codex-fast";
 type Transport = "sse" | "websocket";
-const GPT_6_2_WINDOWS = { "gpt-6.2-sol": 500_000, "gpt-6.2-astra": 272_000 } as const;
+const MODEL_OVERLAY_WINDOWS = {
+  "gpt-6.2-sol": 500_000,
+  "gpt-6.2-astra": 272_000,
+  "gpt-6.3-astra": 272_000,
+} as const;
 
 beforeEach(blockUnexpectedNetwork);
 afterEach(() => {
@@ -53,6 +57,8 @@ it.each([
   ["websocket", "gpt-6.2-sol"],
   ["sse", "gpt-6.2-astra"],
   ["websocket", "gpt-6.2-astra"],
+  ["sse", "gpt-6.3-astra"],
+  ["websocket", "gpt-6.3-astra"],
 ] as const)(
   "SDK fast on reaches the native Codex %s wire for %s, independently of the observed tier",
   async (transport, modelId) => {
@@ -104,16 +110,21 @@ it.each([
         "info",
       );
 
+      const beforeContext = network.catalog.mock.calls.length;
       await session.prompt("/eleith:codex context on");
       expect(session.model?.contextWindow).toBe(872_000);
       expect(session.model?.maxTokens).toBe(model.maxTokens);
+      // GPT-6.3 Astra has no bundled profile, so context uses its own catalog lookup.
+      const contextLookups = modelId === "gpt-6.3-astra" ? 1 : 0;
+      expect(network.catalog).toHaveBeenCalledTimes(beforeContext + contextLookups);
+      const catalogRequests = network.catalog.mock.calls.length;
       const enabledBranch = structuredClone(manager.getBranch());
       resolveAuth.mockClear();
       // Already on is a local no-op, even if discovery has become unavailable.
       network.catalog.mockRejectedValue(new Error("Catalog must not be consulted after enabling"));
       await session.prompt("/eleith:codex fast on");
       expect(confirm).toHaveBeenCalledOnce();
-      expect(network.catalog).toHaveBeenCalledOnce();
+      expect(network.catalog).toHaveBeenCalledTimes(catalogRequests);
       expect(resolveAuth).not.toHaveBeenCalled();
       expect(manager.getBranch()).toEqual(enabledBranch);
 
@@ -125,7 +136,7 @@ it.each([
       });
       expect(beforeStart).toHaveBeenCalledExactlyOnceWith({ messageType: "user", authCalls: 0 });
       expectNativeAuthOnly(resolveAuth);
-      expect(network.catalog).toHaveBeenCalledOnce();
+      expect(network.catalog).toHaveBeenCalledTimes(catalogRequests);
       expect(modelTurns).toHaveBeenCalledOnce();
       expect(modelTurns.mock.lastCall?.[0].contextWindow).toBe(872_000);
       expect(network.payloads).toEqual([
@@ -180,6 +191,7 @@ it.each([
       await session.prompt("/eleith:codex context off");
       expect(session.model?.contextWindow).toBe(model.contextWindow);
       expect(confirm).toHaveBeenCalledTimes(2);
+      expect(network.fetch).toHaveBeenCalledTimes(requests);
       expect(modelTurns).toHaveBeenCalledOnce();
       expect(errors).toEqual([]);
     } finally {
@@ -584,6 +596,13 @@ function createHttpResponses(transport: Transport, payloads: Record<string, unkn
           service_tiers: [{ id: "priority" }],
           additional_speed_tiers: ["fast"],
         },
+        {
+          slug: "gpt-6.3-astra",
+          context_window: 272_000,
+          max_context_window: 872_000,
+          service_tiers: [{ id: "priority" }],
+          additional_speed_tiers: ["fast"],
+        },
       ],
     }),
   );
@@ -643,7 +662,7 @@ function installSocketResponses(payloads: Record<string, unknown>[]) {
 async function createOfflineModelRuntime(
   transport: Transport,
   fetcher: typeof fetch,
-  modelId: "gpt-6-sol" | keyof typeof GPT_6_2_WINDOWS = "gpt-6-sol",
+  modelId: "gpt-6-sol" | keyof typeof MODEL_OVERLAY_WINDOWS = "gpt-6-sol",
 ) {
   const claim = { "https://api.openai.com/auth": { chatgpt_account_id: "fast-sdk-account" } };
   const accessToken = `e30.${Buffer.from(JSON.stringify(claim)).toString("base64url")}.fake-signature`;
@@ -657,12 +676,12 @@ async function createOfflineModelRuntime(
     refreshOnCreate: false,
   });
   if (modelId !== "gpt-6-sol") {
-    // Pi's bundled test SDK predates 6.2. Load it as a catalog overlay, not a provider override.
+    // Pi's bundled test SDK predates these models. Load them as catalog overlays, not provider overrides.
     const template = runtime.getModel("openai-codex", "gpt-6-sol");
     if (!template) throw new Error("Built-in Codex model missing");
     await modelsStore.write("openai-codex", {
       models: [
-        { ...template, id: modelId, name: modelId, contextWindow: GPT_6_2_WINDOWS[modelId] },
+        { ...template, id: modelId, name: modelId, contextWindow: MODEL_OVERLAY_WINDOWS[modelId] },
       ],
       lastModified: Number.MAX_SAFE_INTEGER,
     });

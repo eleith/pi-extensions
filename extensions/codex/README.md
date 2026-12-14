@@ -1,9 +1,11 @@
 # codex
 
 context controls, account usage, and fast-mode requests using Pi's existing Codex login.
-extended context targets 872K, the advertised Codex catalog maximum for GPT-6 Sol,
-GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Sol, and GPT-6.2 Astra. larger Pi catalog windows
-are preserved.
+for models without a bundled limit, turning on extended context checks the Codex catalog.
+select the model in Pi's official Codex provider using OAuth without provider overrides.
+if the catalog advertises a valid maximum, the extension saves it on the current branch
+for offline reuse. for example, GPT-6.3 Astra can go from 272K to 872K. larger Pi catalog
+windows are preserved.
 
 ## why
 
