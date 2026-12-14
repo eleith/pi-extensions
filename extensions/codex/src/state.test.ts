@@ -12,12 +12,15 @@ function preference(
 }
 
 const enabled = { provider: "openai-codex", modelId: "gpt-6-sol", extended: true };
+const disabled = { ...enabled, extended: false };
 
 describe("active branch preferences", () => {
   it("preserves literal branch entries written by context-window before the rename", () => {
     const legacyEntry = preference(enabled, "legacy", null, "eleith-context");
     expect(CONTEXT_ENTRY).toBe("eleith-context");
-    expect(readPreferences([legacyEntry])).toEqual(new Map([["openai-codex/gpt-6-sol", true]]));
+    expect(readPreferences([legacyEntry])).toStrictEqual(
+      new Map([["openai-codex/gpt-6-sol", enabled]]),
+    );
   });
 
   it("returns an empty map for an empty branch", () => {
@@ -25,19 +28,34 @@ describe("active branch preferences", () => {
   });
 
   it("keeps explicit true and false choices separately by provider/model", () => {
-    const branch: SessionEntry[] = [
-      preference(enabled),
-      preference({ ...enabled, modelId: "gpt-6-astra", extended: false }),
-      preference({ ...enabled, provider: "other", extended: false }),
-    ];
+    const astra = { ...disabled, modelId: "gpt-6-astra" };
+    const otherProvider = { ...disabled, provider: "other" };
+    const branch = [preference(enabled), preference(astra), preference(otherProvider)];
     expect(readPreferences(branch)).toEqual(
       new Map([
-        ["openai-codex/gpt-6-sol", true],
-        ["openai-codex/gpt-6-astra", false],
-        ["other/gpt-6-sol", false],
+        ["openai-codex/gpt-6-sol", enabled],
+        ["openai-codex/gpt-6-astra", astra],
+        ["other/gpt-6-sol", otherProvider],
       ]),
     );
   });
+
+  it.each([true, false])("reads a saved ceiling with extended=%s", (extended) => {
+    const saved = { ...enabled, extended, catalogCeiling: 872_000 };
+    expect(readPreferences([preference(saved)])).toStrictEqual(
+      new Map([["openai-codex/gpt-6-sol", saved]]),
+    );
+  });
+
+  it.each([undefined, null, "872000", 0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    "keeps the on/off choice but ignores an invalid ceiling: %s",
+    (catalogCeiling) => {
+      const saved = { ...disabled, catalogCeiling };
+      expect(readPreferences([preference(saved)])).toStrictEqual(
+        new Map([["openai-codex/gpt-6-sol", disabled]]),
+      );
+    },
+  );
 
   it.each([
     undefined,
@@ -77,24 +95,26 @@ describe("active branch preferences", () => {
   });
 
   it("uses the last valid choice in branch order, even with older timestamps", () => {
-    const first = preference(enabled, "first");
-    const second = preference({ ...enabled, extended: false }, "second", first.id);
+    const first = preference({ ...enabled, catalogCeiling: 872_000 }, "first");
+    const second = preference({ ...disabled, catalogCeiling: "invalid" }, "second", first.id);
     second.timestamp = "2025-01-01T00:00:00Z";
     const malformed = preference({ ...enabled, extended: "true" }, "bad", second.id);
     expect(readPreferences([first, second, malformed])).toEqual(
-      new Map([["openai-codex/gpt-6-sol", false]]),
+      new Map([["openai-codex/gpt-6-sol", disabled]]),
     );
     expect(readPreferences([first, second, preference(enabled, "third", second.id)])).toEqual(
-      new Map([["openai-codex/gpt-6-sol", true]]),
+      new Map([["openai-codex/gpt-6-sol", enabled]]),
     );
   });
 
-  it("reads only the supplied branch and does not retain abandoned choices", () => {
+  it("reads only the supplied branch and does not retain abandoned choices or ceilings", () => {
     const shared = preference(enabled, "shared");
+    const savedOff = { ...disabled, catalogCeiling: 872_000 };
+    const astra = { ...enabled, modelId: "gpt-6-astra" };
     const abandoned: SessionEntry[] = [
       shared,
-      preference({ ...enabled, extended: false }, "abandoned", shared.id),
-      preference({ ...enabled, modelId: "gpt-6-astra" }, "abandoned-model", "abandoned"),
+      preference(savedOff, "abandoned", shared.id),
+      preference(astra, "abandoned-model", "abandoned"),
     ];
     const active: SessionEntry[] = [
       shared,
@@ -102,11 +122,11 @@ describe("active branch preferences", () => {
     ];
     expect(readPreferences(abandoned)).toEqual(
       new Map([
-        ["openai-codex/gpt-6-sol", false],
-        ["openai-codex/gpt-6-astra", true],
+        ["openai-codex/gpt-6-sol", savedOff],
+        ["openai-codex/gpt-6-astra", astra],
       ]),
     );
-    expect(readPreferences(active)).toEqual(new Map([["openai-codex/gpt-6-sol", true]]));
+    expect(readPreferences(active)).toEqual(new Map([["openai-codex/gpt-6-sol", enabled]]));
     expect(readPreferences([])).toEqual(new Map());
   });
 });

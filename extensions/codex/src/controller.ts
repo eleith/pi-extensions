@@ -53,7 +53,7 @@ function tokens(value: number | null | undefined): string {
 }
 
 export class ContextController {
-  private preferences = new Map<string, boolean>();
+  private preferences = new Map<string, ContextPreference>();
   private changing: AbortController | undefined;
   private selecting = false;
   private replayPaused = false;
@@ -87,7 +87,7 @@ export class ContextController {
       return;
     const model = ctx.model;
     if (!model || !contextProfile(model)) return;
-    await this.change(ctx, this.preferences.get(modelKey(model)) === true, false);
+    await this.change(ctx, this.preferences.get(modelKey(model))?.extended === true, false);
   }
 
   async handle(args: string, ctx: ContextHost): Promise<void> {
@@ -102,9 +102,8 @@ export class ContextController {
       return;
     }
     const model = ctx.model;
-    const extended =
-      action === "on" ||
-      (action === "toggle" && (!model || this.preferences.get(modelKey(model)) !== true));
+    const previous = model && this.preferences.get(modelKey(model));
+    const extended = action === "on" || (action === "toggle" && previous?.extended !== true);
     this.replayPaused = false;
     this.declinedExtendedReduction = undefined;
     await this.change(ctx, extended, true);
@@ -127,7 +126,7 @@ export class ContextController {
     if (profile && standardWindow !== undefined) {
       extendedWindow = Math.max(standardWindow, profile.extendedWindow);
     }
-    const desiredExtended = this.preferences.get(modelKey(model));
+    const desiredExtended = this.preferences.get(modelKey(model))?.extended;
     return {
       model,
       usage: ctx.getContextUsage(),
@@ -221,10 +220,16 @@ export class ContextController {
 
   private remember(model: Model<Api>, extended: boolean): void {
     const key = modelKey(model);
-    if (this.preferences.get(key) === extended) return;
-    const preference: ContextPreference = { provider: model.provider, modelId: model.id, extended };
+    const previous = this.preferences.get(key);
+    if (previous?.extended === extended) return;
+    const preference: ContextPreference = {
+      ...previous,
+      provider: model.provider,
+      modelId: model.id,
+      extended,
+    };
     this.pi.appendEntry(CONTEXT_ENTRY, preference);
-    this.preferences.set(key, extended);
+    this.preferences.set(key, preference);
   }
 
   private usageAllowsReduction(ctx: ContextHost, target: number): boolean {

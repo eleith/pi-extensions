@@ -123,6 +123,6 @@ describe("active branch fast preferences", () => {
       preference(enabled, "wrong-context-schema", null, CONTEXT_ENTRY),
     ];
     expect(readFastPreferences(branch)).toEqual(new Map([["openai-codex/gpt-6-sol", "on"]]));
-    expect(readPreferences(branch)).toEqual(new Map([["openai-codex/gpt-6-sol", false]]));
+    expect(readPreferences(branch)).toEqual(new Map([["openai-codex/gpt-6-sol", context]]));
   });
 });

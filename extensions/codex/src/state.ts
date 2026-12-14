@@ -5,6 +5,8 @@ export interface ContextPreference {
   readonly provider: string;
   readonly modelId: string;
   readonly extended: boolean;
+  /** Last maximum verified in the Codex catalog, not Pi's active context window. */
+  readonly catalogCeiling?: number;
 }
 
 interface Entry {
@@ -13,25 +15,33 @@ interface Entry {
   readonly data?: unknown;
 }
 
-function isPreference(value: unknown): value is ContextPreference {
-  if (typeof value !== "object" || value === null) return false;
-  return (
-    "provider" in value &&
-    typeof value.provider === "string" &&
-    "modelId" in value &&
-    typeof value.modelId === "string" &&
-    "extended" in value &&
-    typeof value.extended === "boolean"
-  );
+function parsePreference(value: unknown): ContextPreference | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const fields = value as Record<string, unknown>;
+  const { provider, modelId, extended, catalogCeiling } = fields;
+  if (
+    typeof provider !== "string" ||
+    typeof modelId !== "string" ||
+    typeof extended !== "boolean"
+  ) {
+    return undefined;
+  }
+
+  const preference = { provider, modelId, extended };
+  return isPositiveSafeInteger(catalogCeiling) ? { ...preference, catalogCeiling } : preference;
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 // Read only the active branch: a choice on an abandoned branch is not this one's setting.
-export function readPreferences(branch: readonly Entry[]): Map<string, boolean> {
-  const preferences = new Map<string, boolean>();
+export function readPreferences(branch: readonly Entry[]): Map<string, ContextPreference> {
+  const preferences = new Map<string, ContextPreference>();
   for (const entry of branch) {
-    if (entry.type !== "custom" || entry.customType !== CONTEXT_ENTRY || !isPreference(entry.data))
-      continue;
-    preferences.set(`${entry.data.provider}/${entry.data.modelId}`, entry.data.extended);
+    if (entry.type !== "custom" || entry.customType !== CONTEXT_ENTRY) continue;
+    const preference = parsePreference(entry.data);
+    if (preference) preferences.set(`${preference.provider}/${preference.modelId}`, preference);
   }
   return preferences;
 }

@@ -812,6 +812,29 @@ describe("ContextController", () => {
     expect(f.api.appendEntry).toHaveBeenLastCalledWith(CONTEXT_ENTRY, preference(false));
   });
 
+  it.each([700_000, 900_000])(
+    "preserves a saved ceiling of %d through off, restore, and on without using it to select a window",
+    async (catalogCeiling) => {
+      const f = fixture();
+      const saved = { ...preference(true), catalogCeiling };
+      f.state.branch = [entry(saved)];
+      await f.controller.restore(f.ctx);
+      expect(f.state.current?.contextWindow).toBe(872_000);
+
+      await f.controller.handle("off", f.ctx);
+      expect(f.state.current?.contextWindow).toBe(272_000);
+      expect(f.api.appendEntry).toHaveBeenLastCalledWith(CONTEXT_ENTRY, {
+        ...saved,
+        extended: false,
+      });
+
+      await f.controller.restore(f.ctx);
+      await f.controller.handle("on", f.ctx);
+      expect(f.state.current?.contextWindow).toBe(872_000);
+      expect(f.api.appendEntry).toHaveBeenLastCalledWith(CONTEXT_ENTRY, saved);
+    },
+  );
+
   it.each([300_000, 872_000, 1_000_000])(
     "honors catalog override %s rather than a guessed default",
     async (window) => {
