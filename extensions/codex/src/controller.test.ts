@@ -1182,7 +1182,7 @@ describe("explicit Codex context discovery", () => {
     {
       name: "model metadata",
       interfere: (f) => {
-        f.state.current = { ...f.catalog, maxTokens: 12_000 };
+        f.state.current = { ...f.state.current!, maxTokens: 12_000 };
       },
     },
     {
@@ -1197,16 +1197,29 @@ describe("explicit Codex context discovery", () => {
         f.state.idle = false;
       },
     },
+    {
+      name: "provider override",
+      interfere: (f) => {
+        f.state.providerOverride = true;
+      },
+    },
   ])("discards a result after a change to $name while fetching", async ({ interfere }) => {
     const f = fixture(officialModel());
+    // A still-valid result would ask before reducing this window to the discovered ceiling.
+    f.state.current = { ...f.catalog, contextWindow: DISCOVERED_CEILING + 60_000 };
     const waiting = deferred<unknown>();
     f.fetchCatalog.mockReturnValueOnce(waiting.promise);
     const request = f.controller.handle("on", f.ctx);
     interfere(f);
     waiting.resolve(accountCatalog(f.catalog.id));
     await request;
+    expect(f.confirm).not.toHaveBeenCalled();
     expect(f.api.setModel).not.toHaveBeenCalled();
     expect(f.api.appendEntry).not.toHaveBeenCalled();
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(
+      "Context request discarded. Retry /personal:codex context on when idle on an official Codex model.",
+      "warning",
+    );
   });
 
   it("a cancelled lookup cannot unlock a newer lookup when it settles", async () => {

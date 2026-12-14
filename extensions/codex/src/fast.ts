@@ -215,9 +215,15 @@ export class FastController {
         "Priority requests use more of your Codex allowance. This branch/model choice can also affect retries, compaction and cache warming. Speed and priority processing are not guaranteed.",
         { signal: preparation.abortController.signal },
       );
-      if (!this.canApplyPreparation(ctx, preparation) || !confirmed) return;
-      const supported = await this.checkEligibility(ctx, preparation);
-      if (!this.canApplyPreparation(ctx, preparation) || !supported) return;
+      if (!confirmed || !this.requireCurrentModel(ctx, preparation)) return;
+      // Discovery belongs only to the explicit enable command, never to replay.
+      const catalog = await this.fetchCatalog(
+        ctx.modelRegistry,
+        preparation.abortController.signal,
+      );
+      const model = this.requireCurrentModel(ctx, preparation);
+      if (!model) return;
+      if (!this.requirePrioritySupport(ctx, catalog, model.id)) return;
       this.rememberChoice(ctx, "on");
       this.pendingPreparation = undefined;
       this.report(ctx);
@@ -228,14 +234,8 @@ export class FastController {
     }
   }
 
-  // Discovery belongs only to the explicit enable command, never to prompt submission or replay.
-  private async checkEligibility(
-    ctx: FastHost,
-    preparation: EligibilityPreparation,
-  ): Promise<boolean> {
-    const catalog = await this.fetchCatalog(ctx.modelRegistry, preparation.abortController.signal);
-    if (!this.canApplyPreparation(ctx, preparation) || !ctx.model) return false;
-    const eligibility = codexFastEligibility(catalog, ctx.model.id);
+  private requirePrioritySupport(ctx: FastHost, catalog: unknown, modelId: string): boolean {
+    const eligibility = codexFastEligibility(catalog, modelId);
     if (eligibility === "supported") return true;
     const reason =
       eligibility === "unsupported"
@@ -260,17 +260,21 @@ export class FastController {
     return preparation;
   }
 
-  private canApplyPreparation(ctx: FastHost, preparation: EligibilityPreparation): boolean {
+  private requireCurrentModel(
+    ctx: FastHost,
+    preparation: EligibilityPreparation,
+  ): FastHost["model"] {
     // Shutdown/cancellation can expire every host getter; check ownership before touching ctx.
     if (
       this.disposed ||
       this.pendingPreparation !== preparation ||
       preparation.abortController.signal.aborted
-    )
-      return false;
+    ) {
+      return undefined;
+    }
     const model = ctx.model;
-    return (
-      !!model &&
+    if (
+      model &&
       modelKey(model) === preparation.modelKey &&
       model.api === preparation.api &&
       model.baseUrl === preparation.baseUrl &&
@@ -278,7 +282,14 @@ export class FastController {
       ctx.sessionManager.getSessionId() === preparation.sessionId &&
       ctx.sessionManager.getLeafId() === preparation.leafId &&
       isDirectCodexSelection(ctx)
+    ) {
+      return model;
+    }
+    ctx.ui.notify(
+      `Fast request discarded. Retry /${this.commandName} fast on when idle on an official Codex model.`,
+      "warning",
     );
+    return undefined;
   }
 
   private reportPreparationFailure(
@@ -286,7 +297,7 @@ export class FastController {
     ctx: FastHost,
     preparation: EligibilityPreparation,
   ): void {
-    if (!this.canApplyPreparation(ctx, preparation)) return;
+    if (!this.requireCurrentModel(ctx, preparation)) return;
     if (error instanceof CodexAccountError && error.retryAfterMs !== undefined) {
       this.retryAt = this.now() + error.retryAfterMs;
     }

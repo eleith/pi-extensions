@@ -252,7 +252,13 @@ export class ContextController {
       );
       // A branch switch or shutdown can expire the command context while waiting.
       if (!this.live(revision) || lookup.abortController.signal.aborted) return;
-      if (!canUseLookupResult(ctx, snapshot)) return;
+      if (!canUseLookupResult(ctx, snapshot)) {
+        ctx.ui.notify(
+          `Context request discarded. Retry /${this.commandName} context on when idle on an official Codex model.`,
+          "warning",
+        );
+        return;
+      }
       if ("error" in result) {
         ctx.ui.notify(
           `Could not enable extended context: ${result.error} Preference unchanged.`,

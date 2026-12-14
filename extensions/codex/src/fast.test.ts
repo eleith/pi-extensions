@@ -376,6 +376,9 @@ describe("durable branch preferences", () => {
 });
 
 describe("asynchronous enable ownership", () => {
+  const retryWarning =
+    "Fast request discarded. Retry /eleith:codex fast on when idle on an official Codex model.";
+
   it.each(["model", "session", "leaf"])(
     "discards confirmation after the %s changes",
     async (changed) => {
@@ -388,7 +391,7 @@ describe("asynchronous enable ownership", () => {
       await enabling;
       expect(fast.fetchCatalog).not.toHaveBeenCalled();
       expect(fast.appendEntry).not.toHaveBeenCalled();
-      expect(fast.ctx.ui.notify).not.toHaveBeenCalled();
+      expect(fast.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(retryWarning, "warning");
     },
   );
 
@@ -408,10 +411,34 @@ describe("asynchronous enable ownership", () => {
       response.resolve(catalog);
       await enabling;
       expect(fast.appendEntry).not.toHaveBeenCalled();
-      expect(fast.ctx.ui.notify).not.toHaveBeenCalled();
+      expect(fast.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(retryWarning, "warning");
       expect(fast.controller.transform({ model: fast.ctx.model?.id }, fast.ctx)).toBeUndefined();
     },
   );
+
+  it("offers a retry after a stale lookup fails and leaves the saved preference off", async () => {
+    const fast = createFastControllerFixture();
+    fast.ctx.sessionManager.getBranch.mockReturnValue([choice("off")]);
+    fast.controller.restore(fast.ctx);
+    const response = deferred<unknown>();
+    const started = deferred<void>();
+    fast.fetchCatalog.mockImplementationOnce(() => {
+      started.resolve();
+      return response.promise;
+    });
+
+    const enabling = fast.controller.handle("on", fast.ctx);
+    await started.promise;
+    changeSelection(fast, "leaf");
+    response.reject(new Error("Late lookup error"));
+    await enabling;
+    expect(fast.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(retryWarning, "warning");
+    expect(fast.controller.getStatus(fast.ctx)?.preference).toBe("off");
+    expect(fast.appendEntry).not.toHaveBeenCalled();
+
+    await fast.controller.handle("on", fast.ctx);
+    expect(fast.controller.getStatus(fast.ctx)?.preference).toBe("on");
+  });
 
   it("aborts invalidated discovery without letting a late result clear a newer operation", async () => {
     const fast = createFastControllerFixture();
@@ -421,17 +448,21 @@ describe("asynchronous enable ownership", () => {
       oldStarted.resolve();
       return oldCatalog.promise;
     });
-    const oldEnable = fast.controller.handle("on", fast.ctx);
+    const oldHost = { ...fast.ctx };
+    const oldEnable = fast.controller.handle("on", oldHost);
     await oldStarted.promise;
     const oldSignal = fast.fetchCatalog.mock.calls[0][1]!;
     fast.controller.invalidate();
     expect(oldSignal.aborted).toBe(true);
+    const readExpired = expireHost(oldHost);
     const confirmation = deferred<boolean>();
     fast.ctx.ui.confirm.mockReturnValueOnce(confirmation.promise);
     const newEnable = fast.controller.handle("on", fast.ctx);
     oldCatalog.resolve(catalog);
     await oldEnable;
+    expect(readExpired).not.toHaveBeenCalled();
     expect(fast.appendEntry).not.toHaveBeenCalled();
+    expect(fast.ctx.ui.notify).not.toHaveBeenCalled();
     await fast.controller.handle("off", fast.ctx);
     expect(fast.appendEntry).not.toHaveBeenCalled();
     expect(fast.ctx.ui.notify).toHaveBeenLastCalledWith(
@@ -469,13 +500,7 @@ describe("asynchronous enable ownership", () => {
         const notify = fast.ctx.ui.notify;
         fast.controller.dispose();
         fast.controller.dispose();
-        for (const key of ["model", "modelRegistry", "isIdle", "sessionManager", "ui", "hasUI"]) {
-          Object.defineProperty(fast.ctx, key, {
-            get: () => {
-              throw new Error(`Expired ${key}`);
-            },
-          });
-        }
+        const readExpired = expireHost(fast.ctx);
         if (stage === "confirmation") {
           if (outcome === "resolve") confirmation.resolve(true);
           else confirmation.reject(new Error("private late failure"));
@@ -492,6 +517,7 @@ describe("asynchronous enable ownership", () => {
         fast.controller.restore(fast.ctx);
         expect(fast.controller.transform({ model: model.id }, fast.ctx)).toBeUndefined();
         fast.controller.observe(stream({ type: "response.completed" }), fast.ctx);
+        expect(readExpired).not.toHaveBeenCalled();
       }
     },
   );
@@ -631,6 +657,16 @@ function createFastControllerFixture() {
     () => clock.now,
   );
   return { controller, ctx, appendEntry, fetchCatalog, clock };
+}
+
+function expireHost(ctx: FastHost) {
+  const readExpired = vi.fn((key: string) => {
+    throw new Error(`Expired ${key}`);
+  });
+  for (const key of ["model", "modelRegistry", "isIdle", "sessionManager", "ui", "hasUI"]) {
+    Object.defineProperty(ctx, key, { get: () => readExpired(key) });
+  }
+  return readExpired;
 }
 
 function changeSelection(fast: ReturnType<typeof createFastControllerFixture>, changed: string) {
