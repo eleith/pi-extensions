@@ -1102,6 +1102,49 @@ describe("explicit Codex context discovery", () => {
     });
   });
 
+  it.each(["off", "toggle"])(
+    "%s saves off at baseline without a ceiling lookup",
+    async (action) => {
+      const f = fixture(officialModel());
+      f.state.branch = [entry(preference(true, f.catalog.id))];
+      await f.controller.restore(f.ctx);
+
+      await f.controller.handle(action, f.ctx);
+      expect(f.api.appendEntry).toHaveBeenCalledExactlyOnceWith(
+        CONTEXT_ENTRY,
+        preference(false, f.catalog.id),
+      );
+      expect(f.notify).toHaveBeenLastCalledWith(
+        "Extended context turned off. Already using catalog context: 272,000 tokens.",
+        "info",
+      );
+      expect(f.api.setModel).not.toHaveBeenCalled();
+      expect(f.fetchCatalog).not.toHaveBeenCalled();
+
+      await f.controller.handle("toggle", f.ctx);
+      expect(f.fetchCatalog).toHaveBeenCalledOnce();
+      expect(f.state.current?.contextWindow).toBe(DISCOVERED_CEILING);
+    },
+  );
+
+  it("reports a failed off write without changing the window or the saved choice", async () => {
+    const f = fixture(officialModel());
+    f.state.branch = [entry(preference(true, f.catalog.id))];
+    await f.controller.restore(f.ctx);
+    f.api.appendEntry.mockImplementationOnce(() => {
+      throw new Error("Disk write failed");
+    });
+
+    await f.controller.handle("off", f.ctx);
+    expect(f.notify).toHaveBeenLastCalledWith(
+      "Could not save the context preference. The selected window is unchanged.",
+      "warning",
+    );
+    expect(f.controller.getStatus(f.ctx)?.desiredExtended).toBe(true);
+    expect(f.api.setModel).not.toHaveBeenCalled();
+    expect(f.fetchCatalog).not.toHaveBeenCalled();
+  });
+
   it.each(["model select", "branch restore", "shutdown"])(
     "cancels a lookup on %s without reading the expired command context",
     async (event) => {

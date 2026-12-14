@@ -298,7 +298,23 @@ export class ContextController {
       if (this.wasReductionDeclined(current, target)) return;
       if (!ceiling && !canRestoreFromHistory(ctx, current, standardWindow)) return;
     } else if (!ceiling && current.contextWindow === standardWindow) {
-      ctx.ui.notify(`Already using catalog context: ${tokens(standardWindow)} tokens.`, "info");
+      const prefersExtendedContext = this.preferences.get(modelKey(current))?.extended === true;
+      if (prefersExtendedContext) {
+        try {
+          this.remember(current, false);
+        } catch {
+          ctx.ui.notify(
+            "Could not save the context preference. The selected window is unchanged.",
+            "warning",
+          );
+          return;
+        }
+      }
+      const baselineMessage = `Already using catalog context: ${tokens(standardWindow)} tokens.`;
+      const message = prefersExtendedContext
+        ? `Extended context turned off. ${baselineMessage}`
+        : baselineMessage;
+      ctx.ui.notify(message, "info");
       return;
     }
 
